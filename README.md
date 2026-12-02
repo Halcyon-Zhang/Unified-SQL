@@ -87,11 +87,10 @@ We are organizing and cleaning the codebase for public release:
 If you find this work useful, please cite:
 
 ```bibtex
-@article{zhang2027unifiedsql,
-  title   = {{Unified-SQL: A Unified Agentic Framework for Open-Domain Text-to-SQL}},
-  author  = {Huanyao Zhang and Jiaoyang Chen and Boyan Li and Bowen Zhou and Yuqian Han and Jiepeng Zhou and Runhao Zhao and Wentao Zhang and Bin Cui},
-  journal = {Proceedings of the VLDB Endowment},
-  volume  = {20},
-  year    = {2027}
+@misc{zhang2026unifiedsql,
+  title        = {{Unified-SQL: A Unified Agentic Framework for Open-Domain Text-to-SQL}},
+  author       = {Huanyao Zhang and Jiaoyang Chen and Boyan Li and Bowen Zhou and Yuqian Han and Jiepeng Zhou and Runhao Zhao and Wentao Zhang and Bin Cui},
+  year         = {2026},
+  howpublished = {\url{https://github.com/Halcyon-Zhang/Unified-SQL}}
 }
 ```
