@@ -1,0 +1,17 @@
+[model]
+name = "qwen3.5-9b"
+endpoints = ["http://127.0.0.1:8000/v1"]
+temperature = 0.6
+top_p = 0.95
+top_k = 20
+max_output_tokens = 32768
+
+[run]
+exploration_turns = 20
+finalization_turns = 4
+concurrency_per_endpoint = 500
+request_timeout = 900.0
+query_timeout = 60
+retained_rows = 200
+sqlite_workers = 64
+record_thinking = false

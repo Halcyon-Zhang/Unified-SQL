@@ -12,6 +12,7 @@ dependencies = ["aiohttp>=3.9,<4", "sqlparse>=0.5,<1", "tqdm>=4.60,<5"]
 
 [project.optional-dependencies]
 fast = ["uvloop>=0.19,<1"]
+sqlite135 = ["pandas>=2,<3", "google-cloud-bigquery>=3,<4"]
 test = ["pytest>=8,<10"]
 
 [project.scripts]

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 
 from .knowledge import bird_annotations, spider1_annotations
@@ -76,7 +77,69 @@ def sqlite_structure(path):
         }
 
 
-def prepare(dataset, questions, databases, output, *, tables=None, descriptions=None):
+def prepare_sqlite135(questions, databases, output, documents):
+    original = [
+        row
+        for row in iter_jsonl(questions)
+        if re.fullmatch(r"local[0-9]+", row["instance_id"])
+    ]
+    ids = {row["instance_id"] for row in original}
+    if len(original) != 135 or len(ids) != 135:
+        raise ValueError("Expected 135 unique local questions from Spider2-Lite")
+    records, paths = [], {}
+    for row in original:
+        name = row["db"]
+        if name not in paths:
+            paths[name] = database_path(databases, name)
+        context = ""
+        document = row.get("external_knowledge")
+        if document:
+            if documents is None:
+                raise ValueError("Specify --documents for Spider2-Lite reference documents")
+            if Path(document).name != document:
+                raise ValueError(f"Invalid document name for {row['instance_id']}")
+            context = (documents / document).read_text(encoding="utf-8")
+        if not row["question"].strip():
+            raise ValueError(f"Missing question for {row['instance_id']}")
+        records.append(
+            {
+                "qa_id": row["instance_id"],
+                "question": row["question"],
+                "external_context": context,
+                "database": name,
+            }
+        )
+
+    if len(paths) != 30:
+        raise ValueError("Expected 30 databases in the Spider2-Lite SQLite split")
+    output.mkdir(parents=True, exist_ok=True)
+    annotations = "sqlite_schema.json"
+    write_json(output / annotations, {"tables": {}})
+    registry = {
+        name: {
+            "file": os.path.relpath(path, output.resolve()),
+            "annotations": annotations,
+        }
+        for name, path in paths.items()
+    }
+    write_rows(output / "questions.jsonl", records)
+    write_json(output / "databases.json", registry)
+    summary = {
+        "dataset": "sqlite135",
+        "questions": len(records),
+        "databases": len(registry),
+        "question_source_sha256": sha256(questions),
+        "evidence": "official",
+    }
+    write_json(output / "manifest.json", summary)
+    return summary
+
+
+def prepare(
+    dataset, questions, databases, output, *, tables=None, descriptions=None, documents=None
+):
+    if dataset == "sqlite135":
+        return prepare_sqlite135(questions, databases, output, documents)
     with questions.open(encoding="utf-8-sig") as file:
         original = json.load(file)
     if not isinstance(original, list) or not original:

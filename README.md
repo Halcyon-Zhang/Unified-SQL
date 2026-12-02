@@ -15,7 +15,7 @@ Existing Text-to-SQL methods typically assume a **closed-domain** setting where 
   <img src="assets/overview.png" alt="Unified-SQL Framework Overview" width="96%"/>
 </p>
 
-This release provides the core **Unified-SQL** framework implementing the paper's eight-function native tool-calling interface on SQLite for **BIRD dev** and **Spider 1.0 test** across both known-database (closed-domain) and unknown-database (open-domain) settings.
+This release provides the core **Unified-SQL** framework implementing the paper's eight-function native tool-calling interface on SQLite for **BIRD dev**, **Spider 1.0 test**, and **Spider 2.0-Lite SQLite135** across both known-database (closed-domain) and unknown-database (open-domain) settings.
 
 ### Eight-Tool Interface
 
@@ -40,17 +40,17 @@ The catalog supports alternate phrases through reciprocal-rank fusion. The agent
 
 ### 1. Install
 
-Requires Linux, Python 3.11+ (tested on Python 3.12), SQLite with FTS5, and [uv](https://docs.astral.sh/uv/).
+Use Linux, Python 3.12, SQLite with FTS5, and [uv](https://docs.astral.sh/uv/).
 
 ```sh
 uv venv --python 3.12 .venv
-uv pip install -e '.[fast,test]'
+uv pip install --python .venv/bin/python -e '.[fast,test,sqlite135]'
 .venv/bin/python -m pytest -q
 ```
 
-### 2. Start or Connect a Model
+### 2. Start or connect a model
 
-Use an OpenAI-compatible endpoint serving the base `Qwen/Qwen3.5-9B` checkpoint with thinking and native tool calling enabled. The provided config (`configs/qwen35-9b.toml`) expects the served model name `qwen3.5-9b` and a `/v1` API prefix. Run the following in your vLLM serving environment:
+Use an OpenAI-compatible endpoint serving the base Qwen3.5-9B checkpoint with thinking and native tool calling. The configuration expects the served model name `qwen3.5-9b` and a `/v1` API prefix. Run this in the vLLM serving environment.
 
 ```sh
 python -m vllm.entrypoints.openai.api_server --model Qwen/Qwen3.5-9B \
@@ -61,24 +61,32 @@ python -m vllm.entrypoints.openai.api_server --model Qwen/Qwen3.5-9B \
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder
 ```
 
-Optionally override endpoints (use a comma-separated list to distribute full trajectories across replicas; set `UNIFIED_SQL_API_KEY` if your server requires authentication) and verify connectivity:
+Set `UNIFIED_SQL_ENDPOINTS` to connect to an existing deployment. Use a comma-separated list to distribute full trajectories across replicas. An authenticating server can use the `UNIFIED_SQL_API_KEY` environment variable.
 
 ```sh
-export UNIFIED_SQL_ENDPOINTS=http://127.0.0.1:8000/v1
+export UNIFIED_SQL_ENDPOINTS="${UNIFIED_SQL_ENDPOINTS:-http://127.0.0.1:8000/v1}"
 .venv/bin/unified-sql doctor --config configs/qwen35-9b.toml
 ```
 
-The benchmark client defaults to 500 concurrent requests per endpoint, while the serving engine independently controls its active inference batch and queues additional requests. Adjust the serving scheduler to fit your available GPU memory and context budget.
+The benchmark client defaults to 500 concurrent requests per endpoint. The serving engine independently controls its active inference batch and queues additional requests. Adjust the service scheduler for the available GPU memory and context budget.
 
-### 3. Prepare the Benchmark Splits
+### 3. Prepare the benchmark splits
 
-Download [BIRD dev](https://bird-bench.github.io/) (1,534 questions + official database descriptions) and [Spider 1.0 test](https://yale-lily.github.io/spider) (2,147 questions, `test_tables.json`, and original test SQLite databases). Preparation writes model-facing questions and offline references to separate files:
+| Benchmark | Questions per domain | Source files |
+| --- | ---: | --- |
+| [BIRD dev](https://bird-bench.github.io/) | 1,534 | `dev.json`, the dev SQLite databases and their descriptions |
+| [Spider 1.0 test](https://yale-lily.github.io/spider) | 2,147 | `test.json`, `test_tables.json`, and the original test SQLite databases |
+| [Spider 2.0-Lite SQLite135](https://github.com/xlang-ai/Spider2/blob/cafb867313aab4e674652054198f383cf4018943/spider2-lite/README.md) | 135 | `spider2-lite.jsonl`, the local SQLite database archive, `resource/documents`, and `evaluation_suite` |
+
+Use Spider2 revision `cafb867313aab4e674652054198f383cf4018943` and extract the SQLite database archive linked in its setup guide. Set the three source paths below to the directories on your machine. The database path overrides are optional.
 
 ```sh
 export BIRD_DATA=/path/to/bird-dev
 export SPIDER_DATA=/path/to/spider
+export SPIDER2_LITE=/path/to/Spider2/spider2-lite
 export BIRD_DATABASES="${BIRD_DATABASES:-$BIRD_DATA/dev_databases}"
 export SPIDER_DATABASES="${SPIDER_DATABASES:-$SPIDER_DATA/test_database}"
+export SPIDER2_DATABASES="${SPIDER2_DATABASES:-$SPIDER2_LITE/resource/databases/spider2-localdb}"
 
 .venv/bin/unified-sql prepare --dataset bird \
   --questions "$BIRD_DATA/dev.json" --databases "$BIRD_DATABASES" \
@@ -87,36 +95,46 @@ export SPIDER_DATABASES="${SPIDER_DATABASES:-$SPIDER_DATA/test_database}"
 .venv/bin/unified-sql prepare --dataset spider1 \
   --questions "$SPIDER_DATA/test.json" --databases "$SPIDER_DATABASES" \
   --tables "$SPIDER_DATA/test_tables.json" --output data/spider1
+
+.venv/bin/unified-sql prepare --dataset sqlite135 \
+  --questions "$SPIDER2_LITE/spider2-lite.jsonl" --databases "$SPIDER2_DATABASES" \
+  --documents "$SPIDER2_LITE/resource/documents" --output data/sqlite135
 ```
 
-In closed-domain (`known`) runs, the model receives the assigned database name; in open-domain (`unknown`) runs, the model receives the collection scope and discovers the target. Both settings use the authorized SQLite catalog, matching the paper's SQLite evaluation protocol. BIRD supplies official task evidence, and benchmark references are read only by the offline scorer.
+Both domains use the same catalog per benchmark, including all 30 databases for SQLite135. The known-domain prompt includes the target database name. In the unknown domain the model discovers the target through tools. The runner uses one continuous dialogue per question, with BIRD evidence and Spider 2.0-Lite task documents when supplied. Reference SQL and reference CSVs are inputs to scoring.
 
-### 4. Run and Score
+### 4. Run and score
 
-Start with a deterministic 8-question smoke test per cell, then run the full evaluation matrix:
+Run a smoke test with eight questions per benchmark and domain. Omit `--limit` for a full run. Each selected benchmark runs in both domains. To run only SQLite135, keep the `--sqlite135` dataset flag and use `configs/qwen35-9b-sqlite135.toml`.
 
 ```sh
 .venv/bin/unified-sql matrix --config configs/qwen35-9b.toml \
-  --bird data/bird --spider1 data/spider1 --output runs/smoke --limit 8 --score
+  --bird data/bird --spider1 data/spider1 --sqlite135 data/sqlite135 \
+  --output runs/smoke --limit 8 --score --spider2-suite "$SPIDER2_LITE/evaluation_suite"
 
 .venv/bin/unified-sql matrix --config configs/qwen35-9b.toml \
-  --bird data/bird --spider1 data/spider1 --output runs/full --score
+  --bird data/bird --spider1 data/spider1 --sqlite135 data/sqlite135 \
+  --output runs/full --score --spider2-suite "$SPIDER2_LITE/evaluation_suite"
 ```
 
-To run and score a single cell (pass `--limit` for a quick check, or omit it for the full split):
+To run a single domain and score it separately, use `run` and `score`. This example selects two SQLite135 questions.
 
 ```sh
-.venv/bin/unified-sql run --config configs/qwen35-9b.toml \
-  --dataset spider1 --domain unknown --prepared data/spider1 --output runs/spider-open --limit 2
+.venv/bin/unified-sql run --config configs/qwen35-9b-sqlite135.toml \
+  --dataset sqlite135 --domain unknown --prepared data/sqlite135 \
+  --output runs/sqlite135-open --limit 2
 
-.venv/bin/unified-sql score --prepared data/spider1 \
-  --run runs/spider-open/spider1_unknown
+.venv/bin/unified-sql score --prepared data/sqlite135 \
+  --run runs/sqlite135-open/sqlite135_unknown --spider2-suite "$SPIDER2_LITE/evaluation_suite"
 ```
 
-- **Resuming:** Pass `--resume` with the original run settings to continue unstarted questions. A started trajectory interrupted before submission becomes an empty submission on resume; an already recorded submission in the trace is recovered.
-- **Outputs:** Each cell writes `predictions.jsonl`, `solve_trace.jsonl`, `official_scores.jsonl`, and `official_summary.json` (and `matrix` additionally writes `official_matrix.json`).
-- **Evaluation:** BIRD EX compares result sets; Spider EX uses the vendored official execution comparator ([test-suite-sql-eval](https://github.com/taoyds/test-suite-sql-eval/tree/e97acc546ecbee8fa27fa8dbf025ef61493a876c)) on the original test SQLite files. See [THIRD_PARTY.md](THIRD_PARTY.md) for license details.
-- **Data hygiene:** Benchmark traces can contain database rows and SQL. Model endpoints and credentials are supplied at runtime; prepared data, run artifacts, and local environments are excluded via `.gitignore`.
+Add `--resume` with the original run settings to continue unstarted questions. A started trajectory interrupted before submission becomes an empty submission on resume. A submission already recorded in the trace can be recovered.
+
+Each scored cell writes `predictions.jsonl`, `solve_trace.jsonl`, `official_scores.jsonl`, and `official_summary.json`. The scorer verifies one trajectory start and one prediction record per question. A scored matrix also writes `official_matrix.json` at its output root. The `full_dataset` field is true for complete cells.
+
+BIRD EX compares result sets. Spider 1.0 EX uses the official execution comparator on the original test SQLite files. SQLite135 uses the official `exec_result` comparator with its reference CSVs and per-question settings. Generated SQLite135 CSVs are temporary. Empty submissions and execution failures count as incorrect. [Spider 1.0 evaluator](https://github.com/taoyds/test-suite-sql-eval/tree/e97acc546ecbee8fa27fa8dbf025ef61493a876c) · [Spider 2.0-Lite evaluator](https://github.com/xlang-ai/Spider2/blob/cafb867313aab4e674652054198f383cf4018943/spider2-lite/evaluation_suite/README.md)
+
+Benchmark traces can contain database rows and SQL. Model endpoints and credentials are supplied at runtime. Prepared data, run artifacts, and local environments are excluded by Git ignore rules.
 
 ---
 
@@ -145,7 +163,8 @@ Execution accuracy (EX, %) with target databases and schemas withheld across 14 
 - [x] Core **Unified-SQL** framework (native tool-calling loop, eight-tool interface, FTS5/RRF catalog search, evidence-backed review, finalization phase, and SQLite read-only authorizer backend)
 - [x] BIRD dev and Spider 1.0 test preparation, execution, and official evaluation CLI (`unified-sql`)
 - [x] Contract test suite (`tests/test_contract.py`)
-- [ ] Spider 2.0-Lite (SQLite & BigQuery) backend adapter and reproduction configs *(upcoming)*
+- [x] Spider 2.0-Lite SQLite135 preparation, dual-domain runs, and official execution scoring
+- [ ] Spider 2.0-Lite BigQuery backend adapter and reproduction configs *(upcoming)*
 
 ---
 

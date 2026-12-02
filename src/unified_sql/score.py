@@ -1,4 +1,4 @@
-"""Official-style execution accuracy on the original BIRD and Spider1 databases."""
+"""Execution accuracy on the original benchmark SQLite databases."""
 
 from __future__ import annotations
 
@@ -93,7 +93,7 @@ def _one_job(dataset, domain, p, reference, registry):
     return dataset, p["qa_id"], normalized, reference["sql"], registry[name], bindings
 
 
-def score(prepared, run_dir, workers=32):
+def score(prepared, run_dir, workers=32, *, spider2_suite=None):
     manifest = json.loads((run_dir / "manifest.json").read_text())
     if (
         sha256(prepared / "questions.jsonl") != manifest["question_sha256"]
@@ -101,7 +101,6 @@ def score(prepared, run_dir, workers=32):
     ):
         raise ValueError("Prepared data do not match the run manifest")
     predictions = read_jsonl(run_dir / "predictions.jsonl")
-    gold = {r["qa_id"]: r for r in read_jsonl(prepared / "gold.jsonl")}
     trace = iter_jsonl(run_dir / "solve_trace.jsonl")
     starts = Counter(
         row["qa_id"] for row in trace if row["event_type"] == "solve_started"
@@ -117,9 +116,25 @@ def score(prepared, run_dir, workers=32):
         )
     registry, _ = load_prepared(prepared)
     ds, domain = manifest["dataset"], manifest["domain"]
-    jobs = [_one_job(ds, domain, p, gold[p["qa_id"]], registry) for p in predictions]
-    with ProcessPoolExecutor(max_workers=workers, initializer=_init) as pool:
-        results = list(pool.map(_evaluate, jobs, chunksize=4))
+    metadata = {}
+    metric = "official EX on original SQLite databases"
+    if ds == "sqlite135":
+        from .sqlite135_score import evaluate_sqlite135
+
+        records = read_jsonl(prepared / "questions.jsonl")
+        if not expected <= {row["qa_id"] for row in records}:
+            raise ValueError("Scored IDs must belong to the prepared SQLite135 split")
+        results, metadata = evaluate_sqlite135(
+            spider2_suite, registry, predictions, workers, manifest["query_timeout"]
+        )
+        metric = "official Spider2-Lite exec_result EX on SQLite135"
+        full_size = len(records)
+    else:
+        gold = {r["qa_id"]: r for r in read_jsonl(prepared / "gold.jsonl")}
+        jobs = [_one_job(ds, domain, p, gold[p["qa_id"]], registry) for p in predictions]
+        with ProcessPoolExecutor(max_workers=workers, initializer=_init) as pool:
+            results = list(pool.map(_evaluate, jobs, chunksize=4))
+        full_size = len(gold)
     for r, p in zip(results, predictions, strict=True):
         r["submission_sql_sha256"] = hashlib.sha256(
             str(p.get("predicted_sql") or "").encode()
@@ -129,11 +144,11 @@ def score(prepared, run_dir, workers=32):
     summary = {
         "dataset": ds,
         "domain": domain,
-        "metric": "official EX on original SQLite databases",
+        "metric": metric,
         "correct": correct,
         "total": len(results),
         "accuracy": round(100 * correct / len(results), 4),
-        "full_dataset": len(results) == len(gold),
+        "full_dataset": len(results) == full_size,
         "single_trajectory_verified": True,
         "status_counts": dict(Counter(p["status"] for p in predictions)),
         "maximum_model_turns": max(p["turn_count"] for p in predictions),
@@ -141,6 +156,7 @@ def score(prepared, run_dir, workers=32):
             sum(p["turn_count"] for p in predictions) / len(predictions), 4
         ),
         "submission_sha256": sha256(run_dir / "predictions.jsonl"),
+        **metadata,
     }
     write_json(run_dir / "official_summary.json", summary)
     return summary

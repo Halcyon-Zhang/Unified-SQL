@@ -744,10 +744,8 @@ class SQLiteScopeBackend:
         prefix = f"{quote_identifier(namespace)}." if len(self.scope.databases) > 1 else ""
         return self.execute(f"SELECT * FROM {prefix}{quote_identifier(table_name)} LIMIT {safe_limit}")
 
-    def execute(self, query: str, *, count_rows: bool = True) -> Dict[str, Any]:
-        sql = ensure_read_only_sql(
-            normalize_scope_namespace_references(query, self.scope.databases)
-        )
+    def query_connection(self, sql: str):
+        """Resolve the same SQLite bindings for interactive and offline execution."""
         # All names remain available to discovery; only referenced files are
         # attached for this query, so a 30+ database lake works on stock SQLite.
         referenced = referenced_namespaces(sql, list(self.scope.databases))
@@ -758,10 +756,15 @@ class SQLiteScopeBackend:
         no_namespace_in_large_lake = not referenced and len(self.scope.databases) > 10
         if no_namespace_in_large_lake and re.search(r"(?i)\bsqlite_(?:master|schema)\b", sql):
             raise ValueError("large lake queries must qualify system tables as namespace.sqlite_master")
+        return self.connection([] if no_namespace_in_large_lake else (referenced or None))
+
+    def execute(self, query: str, *, count_rows: bool = True) -> Dict[str, Any]:
+        sql = ensure_read_only_sql(
+            normalize_scope_namespace_references(query, self.scope.databases)
+        )
         deadline = time.monotonic() + self.timeout_seconds
         try:
-            connection = self.connection([] if no_namespace_in_large_lake else (referenced or None))
-            with connection as conn:
+            with self.query_connection(sql) as conn:
                 def _query():
                     conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10_000)
                     cursor = conn.cursor()
@@ -792,7 +795,11 @@ class SQLiteScopeBackend:
 
                 columns, preview, total, truncated, count_complete = self._run_bounded(conn, _query)
         except sqlite3.OperationalError as exc:
-            if no_namespace_in_large_lake and "no such table" in str(exc).lower():
+            if (
+                "no such table" in str(exc).lower()
+                and len(self.scope.databases) > 10
+                and not referenced_namespaces(sql, list(self.scope.databases))
+            ):
                 raise ValueError("large lake queries must qualify business tables as namespace.table") from exc
             raise
         return {
