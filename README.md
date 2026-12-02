@@ -15,39 +15,108 @@ Existing Text-to-SQL methods typically assume a **closed-domain** setting where 
   <img src="assets/overview.png" alt="Unified-SQL Framework Overview" width="96%"/>
 </p>
 
-### Key Designs
+This release provides the core **Unified-SQL** framework implementing the paper's eight-function native tool-calling interface on SQLite for **BIRD dev** and **Spider 1.0 test** across both known-database (closed-domain) and unknown-database (open-domain) settings.
 
-1. **Layered, Bounded-Output Discovery:** Pairs full-text catalog search (with compact evidence cards) and paginated browsing across databases, tables, columns, and sample rows, plus lightweight notices for similarly named databases, enabling scalable and complete discovery under bounded context.
-2. **Evidence-Backed Execution and Submission:** Separates compact model-visible execution previews from retained backend responses in an evidence record $\mathcal{E}$, supporting at-most-once, high-precision conflict review and a reserved finalization phase within the total turn budget $T$.
-3. **Safe, Environment-Agnostic Abstraction:** Decouples the exploration loop from database backends, benchmark formats, and model providers through a uniform eight-tool interface and a benchmark-blind data-access layer with engine-enforced read-only, billed-byte, and timeout boundaries across **SQLite** and **BigQuery**.
+### Eight-Tool Interface
 
----
-
-## Eight-Tool Interface
-
-All tools are read-only, return bounded outputs regardless of collection size, and share an identical interface across SQLite and BigQuery:
+All tools are read-only, return bounded outputs regardless of collection size, and share a uniform interface:
 
 | Level | Tool | Bounded Output |
 | :--- | :--- | :--- |
-| **Database** | `list_databases` | Paginated DB names (full coverage) |
-| **Database** | `search_databases` | Ranked DBs with evidence cards |
-| **Table** | `list_tables` | Paginated table names + total count |
-| **Table** | `search_tables` | Ranked tables with matched columns |
-| **Column** | `describe_table` | Paginated columns, types, keys, and descriptions |
-| **Value** | `sample_rows` | Bounded sample rows ($\le 20$ rows) |
-| **Execute** | `execute_sql` | Compact preview ($\le 30$ rows); tool response retained in $\mathcal{E}$ |
-| **Submit** | `submit_sql` | Acceptance, error recovery hint, or at most one conflict review |
+| **Database** | `list_databases` | Paginated authorized database names (full coverage) |
+| **Database** | `search_databases` | Ranked databases and compact evidence cards |
+| **Table** | `list_tables` | Paginated table names and total table count |
+| **Table** | `search_tables` | Ranked tables and matched columns, with an optional database filter |
+| **Column** | `describe_table` | Paginated columns, SQL types, keys, and available annotations |
+| **Value** | `sample_rows` | Up to 20 example records |
+| **Execute** | `execute_sql` | Read-only execution result with up to 30 preview rows and completeness flags; tool response retained in $\mathcal{E}$ |
+| **Submit** | `submit_sql` | Accepted SQL, execution error hint, or at most one bounded request to review an evidenced conflict |
+
+The catalog supports alternate phrases through reciprocal-rank fusion. The agent retains bounded execution evidence separately from its model-visible previews, can request at most one evidence-grounded review before the last turn, and restricts finalization exclusively to `submit_sql`. An exhausted trajectory produces an empty submission rather than falling back to an exploratory probe.
 
 ---
 
-## Supported Benchmarks & Settings
+## Quick Start
 
-Unified-SQL runs with **one shared configuration** across both open-domain ($S = \mathcal{C}$) and closed-domain ($S = \{D^*\}$) settings:
+### 1. Install
 
-- **Spider 2.0-Lite (SQLite):** 135 questions over 30 local databases (413 tables)
-- **Spider 2.0-Lite (BigQuery):** 205 questions over 70 benchmark databases spanning 114 Google Cloud public datasets (3,603 tables)
-- **BIRD (dev):** 1,534 questions over 11 databases (with official evidence as task context)
-- **Spider 1.0 (test):** 2,147 questions over 40 databases
+Requires Linux, Python 3.11+ (tested on Python 3.12), SQLite with FTS5, and [uv](https://docs.astral.sh/uv/).
+
+```sh
+uv venv --python 3.12 .venv
+uv pip install -e '.[fast,test]'
+.venv/bin/python -m pytest -q
+```
+
+### 2. Start or Connect a Model
+
+Use an OpenAI-compatible endpoint serving the base `Qwen/Qwen3.5-9B` checkpoint with thinking and native tool calling enabled. The provided config (`configs/qwen35-9b.toml`) expects the served model name `qwen3.5-9b` and a `/v1` API prefix. Run the following in your vLLM serving environment:
+
+```sh
+python -m vllm.entrypoints.openai.api_server --model Qwen/Qwen3.5-9B \
+  --port 8000 --served-model-name qwen3.5-9b \
+  --dtype bfloat16 --tensor-parallel-size 1 --max-model-len 262144 \
+  --gpu-memory-utilization 0.88 --max-num-seqs 64 --max-num-batched-tokens 16384 \
+  --generation-config vllm --enable-prefix-caching --enable-auto-tool-choice \
+  --reasoning-parser qwen3 --tool-call-parser qwen3_coder
+```
+
+Optionally override endpoints (use a comma-separated list to distribute full trajectories across replicas; set `UNIFIED_SQL_API_KEY` if your server requires authentication) and verify connectivity:
+
+```sh
+export UNIFIED_SQL_ENDPOINTS=http://127.0.0.1:8000/v1
+.venv/bin/unified-sql doctor --config configs/qwen35-9b.toml
+```
+
+The benchmark client defaults to 500 concurrent requests per endpoint, while the serving engine independently controls its active inference batch and queues additional requests. Adjust the serving scheduler to fit your available GPU memory and context budget.
+
+### 3. Prepare the Benchmark Splits
+
+Download [BIRD dev](https://bird-bench.github.io/) (1,534 questions + official database descriptions) and [Spider 1.0 test](https://yale-lily.github.io/spider) (2,147 questions, `test_tables.json`, and original test SQLite databases). Preparation writes model-facing questions and offline references to separate files:
+
+```sh
+export BIRD_DATA=/path/to/bird-dev
+export SPIDER_DATA=/path/to/spider
+export BIRD_DATABASES="${BIRD_DATABASES:-$BIRD_DATA/dev_databases}"
+export SPIDER_DATABASES="${SPIDER_DATABASES:-$SPIDER_DATA/test_database}"
+
+.venv/bin/unified-sql prepare --dataset bird \
+  --questions "$BIRD_DATA/dev.json" --databases "$BIRD_DATABASES" \
+  --descriptions "$BIRD_DATA/dev_databases" --output data/bird
+
+.venv/bin/unified-sql prepare --dataset spider1 \
+  --questions "$SPIDER_DATA/test.json" --databases "$SPIDER_DATABASES" \
+  --tables "$SPIDER_DATA/test_tables.json" --output data/spider1
+```
+
+In closed-domain (`known`) runs, the model receives the assigned database name; in open-domain (`unknown`) runs, the model receives the collection scope and discovers the target. Both settings use the authorized SQLite catalog, matching the paper's SQLite evaluation protocol. BIRD supplies official task evidence, and benchmark references are read only by the offline scorer.
+
+### 4. Run and Score
+
+Start with a deterministic 8-question smoke test per cell, then run the full evaluation matrix:
+
+```sh
+.venv/bin/unified-sql matrix --config configs/qwen35-9b.toml \
+  --bird data/bird --spider1 data/spider1 --output runs/smoke --limit 8 --score
+
+.venv/bin/unified-sql matrix --config configs/qwen35-9b.toml \
+  --bird data/bird --spider1 data/spider1 --output runs/full --score
+```
+
+To run and score a single cell (pass `--limit` for a quick check, or omit it for the full split):
+
+```sh
+.venv/bin/unified-sql run --config configs/qwen35-9b.toml \
+  --dataset spider1 --domain unknown --prepared data/spider1 --output runs/spider-open --limit 2
+
+.venv/bin/unified-sql score --prepared data/spider1 \
+  --run runs/spider-open/spider1_unknown
+```
+
+- **Resuming:** Pass `--resume` with the original run settings to continue unstarted questions. A started trajectory interrupted before submission becomes an empty submission on resume; an already recorded submission in the trace is recovered.
+- **Outputs:** Each cell writes `predictions.jsonl`, `solve_trace.jsonl`, `official_scores.jsonl`, and `official_summary.json` (and `matrix` additionally writes `official_matrix.json`).
+- **Evaluation:** BIRD EX compares result sets; Spider EX uses the vendored official execution comparator ([test-suite-sql-eval](https://github.com/taoyds/test-suite-sql-eval/tree/e97acc546ecbee8fa27fa8dbf025ef61493a876c)) on the original test SQLite files. See [THIRD_PARTY.md](THIRD_PARTY.md) for license details.
+- **Data hygiene:** Benchmark traces can contain database rows and SQL. Model endpoints and credentials are supplied at runtime; prepared data, run artifacts, and local environments are excluded via `.gitignore`.
 
 ---
 
@@ -73,12 +142,10 @@ Execution accuracy (EX, %) with target databases and schemas withheld across 14 
 
 ## Release Status
 
-We are organizing and cleaning the codebase for public release:
-
-- [x] Framework overview, tool interface specification, and main benchmark results
-- [ ] Core **Unified-SQL** framework (exploration loop, eight-tool interface, evidence-backed review, SQLite & BigQuery adapters) *(uploading shortly)*
-- [ ] Benchmark preparation and evaluation scripts (Spider 2.0-Lite, BIRD, Spider 1.0)
-- [ ] Reproduction instructions and configuration files
+- [x] Core **Unified-SQL** framework (native tool-calling loop, eight-tool interface, FTS5/RRF catalog search, evidence-backed review, finalization phase, and SQLite read-only authorizer backend)
+- [x] BIRD dev and Spider 1.0 test preparation, execution, and official evaluation CLI (`unified-sql`)
+- [x] Contract test suite (`tests/test_contract.py`)
+- [ ] Spider 2.0-Lite (SQLite & BigQuery) backend adapter and reproduction configs *(upcoming)*
 
 ---
 

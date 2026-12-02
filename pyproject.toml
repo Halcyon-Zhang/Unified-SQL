@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unified-sql"
+version = "0.1.0"
+description = "Single-trajectory tool calling for text-to-SQL"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["aiohttp>=3.9,<4", "sqlparse>=0.5,<1", "tqdm>=4.60,<5"]
+
+[project.optional-dependencies]
+fast = ["uvloop>=0.19,<1"]
+test = ["pytest>=8,<10"]
+
+[project.scripts]
+unified-sql = "unified_sql.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"unified_sql._spider_eval" = ["LICENSE"]
